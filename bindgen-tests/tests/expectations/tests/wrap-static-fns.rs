@@ -57,6 +57,16 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    #[link_name = "takes_const_ptr__extern"]
+    pub fn takes_const_ptr(p: *mut ::std::os::raw::c_uint);
+}
+unsafe extern "C" {
+    #[link_name = "takes_ptr_to_array__extern"]
+    pub fn takes_ptr_to_array(
+        value: *mut [::std::os::raw::c_int; 4usize],
+    ) -> *mut [::std::os::raw::c_int; 4usize];
+}
+unsafe extern "C" {
     #[link_name = "no_extra_argument__extern"]
     pub fn no_extra_argument(va: *mut __va_list_tag);
 }

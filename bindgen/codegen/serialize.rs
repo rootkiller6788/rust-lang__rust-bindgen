@@ -58,7 +58,7 @@ impl<'a> CSerialize<'a> for Function {
         &self,
         ctx: &BindgenContext,
         (item, wrap_as_variadic): Self::Extra,
-        stack: &mut Vec<String>,
+        _stack: &mut Vec<String>,
         writer: &mut W,
     ) -> Result<(), CodegenError> {
         if self.kind() != FunctionKind::Function {
@@ -117,38 +117,49 @@ impl<'a> CSerialize<'a> for Function {
         let wrap_name = format!("{name}{}", ctx.wrap_static_fns_suffix());
 
         // The function's return type
-        let (ret_item, ret_ty) = {
-            let type_id = signature.return_type();
-            let ret_item = ctx.resolve_item(type_id);
-            let ret_ty = ret_item.expect_type();
-
-            // Write `ret_ty`.
-            ret_ty.serialize(ctx, ret_item, stack, writer)?;
-
-            (ret_item, ret_ty)
-        };
+        let ret_item = ctx.resolve_item(signature.return_type());
+        let ret_ty = ret_item.expect_type();
 
         const INDENT: &str = "    ";
 
-        // Write `wrap_name(args`.
-        write!(writer, " {wrap_name}(")?;
-        serialize_args(&args, ctx, writer)?;
+        // Serialize the argument list. It is threaded through the return
+        // type's declarator (via the wrapper name), so that e.g. a
+        // pointer-to-array return type is emitted as
+        // `int (*wrap_name(args))[N]` instead of the invalid
+        // `int *[N] wrap_name(args)`.
+        let mut args_buf: Vec<u8> = Vec::new();
+        serialize_args(&args, ctx, &mut args_buf)?;
+        let mut args_str = String::from_utf8(args_buf).map_err(|e| {
+            CodegenError::Serialize {
+                msg: format!("invalid UTF-8 in wrapper arguments: {e}"),
+                loc: get_loc(item),
+            }
+        })?;
+        if wrap_as_variadic.is_some() {
+            args_str.push_str(", ...");
+        }
+
+        // Write the return type with the wrapper's full declarator (name and
+        // arguments) as the base of its declarator.
+        let mut decl_stack = vec![format!("{wrap_name}({args_str})")];
+        ret_ty.serialize(ctx, ret_item, &mut decl_stack, writer)?;
 
         if wrap_as_variadic.is_none() {
-            // Write `) { name(` if the function returns void and `) { return name(` if it does not.
+            // Write `{ name(` if the function returns void and `{ return name(` if it does not.
             if ret_ty.is_void() {
-                write!(writer, ") {{ {name}(")?;
+                write!(writer, " {{ {name}(")?;
             } else {
-                write!(writer, ") {{ return {name}(")?;
+                write!(writer, " {{ return {name}(")?;
             }
         } else {
-            // Write `, ...) {`
-            writeln!(writer, ", ...) {{")?;
+            // Write `{`
+            writeln!(writer, " {{")?;
 
             // Declare the return type `RET_TY ret;` if their is a need to do so
             if !ret_ty.is_void() {
                 write!(writer, "{INDENT}")?;
-                ret_ty.serialize(ctx, ret_item, stack, writer)?;
+                let mut ret_decl_stack = vec![];
+                ret_ty.serialize(ctx, ret_item, &mut ret_decl_stack, writer)?;
                 writeln!(writer, " ret;")?;
             }
 
@@ -302,8 +313,37 @@ impl<'a> CSerialize<'a> for Type {
                 }
             }
             TypeKind::Array(type_id, length) => {
-                type_id.serialize(ctx, (), stack, writer)?;
-                write!(writer, " [{length}]")?;
+                // Collect all the nested array dimensions so the suffixes are
+                // written in declaration order (outermost first). `element`
+                // is the innermost non-array type.
+                let mut lengths = vec![*length];
+                let mut element = *type_id;
+                while let TypeKind::Array(inner, len) =
+                    ctx.resolve_type(element).kind()
+                {
+                    lengths.push(*len);
+                    element = *inner;
+                }
+
+                // If the array is a pointee (e.g. `int (*p)[N]`), the pointer
+                // must be parenthesized: `int (*p) [N]` rather than the
+                // invalid `int *p [N]`.
+                let needs_parens = stack.iter().any(|tok| tok.starts_with('*'));
+
+                if needs_parens {
+                    element.serialize(ctx, (), &mut vec![], writer)?;
+                    write!(writer, " (")?;
+                    while let Some(item) = stack.pop() {
+                        write!(writer, "{item}")?;
+                    }
+                    write!(writer, ")")?;
+                } else {
+                    element.serialize(ctx, (), stack, writer)?;
+                }
+
+                for len in lengths {
+                    write!(writer, " [{len}]")?;
+                }
             }
             TypeKind::Function(signature) => {
                 if self.is_const() {
@@ -345,7 +385,17 @@ impl<'a> CSerialize<'a> for Type {
                 }
             }
             TypeKind::ResolvedTypeRef(type_id) => {
-                if self.is_const() {
+                // A `const` on a `ResolvedTypeRef` that points to a pointer or
+                // reference qualifies the pointer itself (e.g. `int *const`),
+                // not its pointee. The `Pointer`/`Reference` serialization
+                // already emits that qualifier, so emitting `const ` here would
+                // incorrectly const-qualify the pointee (e.g. turning
+                // `uint32_t *const` into `const uint32_t *`).
+                let pointee_is_ptr = matches!(
+                    ctx.resolve_type(*type_id).kind(),
+                    TypeKind::Pointer(_) | TypeKind::Reference(_)
+                );
+                if self.is_const() && !pointee_is_ptr {
                     write!(writer, "const ")?;
                 }
                 type_id.serialize(ctx, (), stack, writer)?;

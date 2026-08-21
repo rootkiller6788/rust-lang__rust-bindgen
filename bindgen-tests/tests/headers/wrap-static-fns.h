@@ -56,6 +56,14 @@ static inline int takes_fn_with_no_args(int(f)(void)) {
     return f();
 }
 
+static inline void takes_const_ptr(unsigned int* const p) {
+    *p = 0;
+}
+
+static inline int (*takes_ptr_to_array(int (*value)[4]))[4] {
+    return value;
+}
+
 static inline int variadic(int x, ...) {
     return x;
 }
